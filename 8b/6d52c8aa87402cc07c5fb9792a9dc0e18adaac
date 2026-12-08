@@ -1,0 +1,28 @@
+src/main/java/com/ldiamond/sqgraph/SqgraphApplication.java
+  s_264d4aa62328a7::t_1a60a3f07ecc8c 33,110,114,119,126,128,134,157,163,321,324,337,344,363,376
+calm.json
+  s_264d4aa62328a7::t_1a60a3f07ecc8c 104
+src/test/java/com/ldiamond/sqgraph/SqgraphApplicationTests.java
+  s_264d4aa62328a7::t_1a60a3f07ecc8c 13-15,23-28,46-51,61-78,111-114,117,128-132,134,146-149,151,171-175,177,180,203-207,209-210,535-546,572-576,635-639,649-653,661-665,754,756-757,759-761,764,766,809-810,833-836,838-839,855-857,859-860,869-870,940,970-974,990,1003,1017
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "8b6d52c8aa87402cc07c5fb9792a9dc0e18adaac",
+  "prompts": {},
+  "humans": {
+    "h_bb8abe7e00e0ce": {
+      "author": "Larry Diamond <ldiamond@ldiamond.com>"
+    }
+  },
+  "sessions": {
+    "s_264d4aa62328a7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "484b52e0-f0e0-46e2-9677-7473e620c336",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Larry Diamond <ldiamond@ldiamond.com>"
+    }
+  }
+}
