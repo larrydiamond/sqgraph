@@ -50,6 +50,8 @@ macOS / Linux:
 ./gradlew build
 ```
 
+The build also checks the code against [Netflix Nebula ArchRules](https://github.com/nebula-plugins/nebula-archrules-plugin) (deprecation, Guava, javax, Joda, nullability, security CVE, Spring and testing framework rules). Rules run per source set (`./gradlew checkArchRulesMain checkArchRulesTest`) as part of `check`, and `./gradlew archRulesConsoleReport` prints a summary of every rule and its violations. The build fails only on `HIGH` priority violations.
+
 ## How to run 
 
 Windows:
