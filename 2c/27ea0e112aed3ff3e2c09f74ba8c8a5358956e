@@ -1,0 +1,26 @@
+docs/userguide/index.html
+  s_264d4aa62328a7::t_830f830c0ce3ff 209
+calm.json
+  s_264d4aa62328a7::t_830f830c0ce3ff 26-45
+build.gradle
+  s_264d4aa62328a7::t_830f830c0ce3ff 12,74-83,90-99
+  s_264d4aa62328a7::t_1430574f4bd346 100
+README.md
+  s_264d4aa62328a7::t_830f830c0ce3ff 53-54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2c27ea0e112aed3ff3e2c09f74ba8c8a5358956e",
+  "prompts": {},
+  "sessions": {
+    "s_264d4aa62328a7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "484b52e0-f0e0-46e2-9677-7473e620c336",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": null
+    }
+  }
+}
