@@ -30,11 +30,9 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.RestClient;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.HttpEntity;
 import org.apache.commons.lang3.StringUtils;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -109,31 +107,31 @@ public class SqgraphApplication {
 
 		// build synthetics and HTTP helpers
 		final Map<String, SyntheticMetric> syntheticMetrics = populateSynthetics(config);
-		final RestTemplate restTemplate = new RestTemplate();
+		final RestClient restClient = RestClient.create();
 		final HttpHeaders headers = buildAuthHeaders(login);
 
 		// validate token
-		if (!validateSonarToken(config, headers, restTemplate)) {
+		if (!validateSonarToken(config, headers, restClient)) {
 			log.error("Invalid SonarQube token.");
 			return args -> {};
 		}
 
-		loadDataAndGenerateReport(config, syntheticMetrics, headers, restTemplate);
+		loadDataAndGenerateReport(config, syntheticMetrics, headers, restClient);
 
 		log.info ("Successful completion.");
 		return args -> {};
 	}
 
 	@VisibleForTesting
-	void loadDataAndGenerateReport(final Config config, final Map<String,SyntheticMetric> syntheticMetrics, final HttpHeaders headers, final RestTemplate restTemplate) {
+	void loadDataAndGenerateReport(final Config config, final Map<String,SyntheticMetric> syntheticMetrics, final HttpHeaders headers, final RestClient restClient) {
 		// expand applications (search queries -> concrete applications)
-		expandApplications(config, headers, restTemplate);
+		expandApplications(config, headers, restClient);
 
 		// build title map
 		final Map<String, String> titleLookup = buildTitleLookup(config);
 
 		// fetch history for each expanded application
-		final Map<String, AssembledSearchHistory> rawMetrics = fetchRawMetricsForApps(config, syntheticMetrics, headers, restTemplate);
+		final Map<String, AssembledSearchHistory> rawMetrics = fetchRawMetricsForApps(config, syntheticMetrics, headers, restClient);
 
 		// produce dashboard + graphs
 		final HashBasedTable<String, String, Double> dashboardData = HashBasedTable.create(config.getMetrics().length, 100);
@@ -156,13 +154,13 @@ public class SqgraphApplication {
 	}
 
 	public static AssembledSearchHistory getHistory (final Config config, final String sdfsqString, final String key, final String metrics, 
-	final HttpHeaders headers, RestTemplate restTemplate) {
+	final HttpHeaders headers, RestClient restClient) {
 		final AssembledSearchHistory assembledSearchHistory = new AssembledSearchHistory();
 		int page = 1;
 		boolean notYetLastPage = true;
 		do {
 			final String uri = config.getUrl() + "/api/measures/search_history?from="+sdfsqString+"&p="+page+"&ps=999&component=" + key + "&metrics=" + metrics;
-			final ResponseEntity<SearchHistory> response = restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<String>(headers), SearchHistory.class);
+			final ResponseEntity<SearchHistory> response = restClient.get().uri(uri).headers(h -> h.addAll(headers)).retrieve().toEntity(SearchHistory.class);
 			final SearchHistory result = response.getBody();
 			if (result == null)
 				return assembledSearchHistory;
@@ -320,10 +318,10 @@ public class SqgraphApplication {
 	}
 
 	@VisibleForTesting
-	boolean validateSonarToken(Config config, HttpHeaders headers, RestTemplate restTemplate) {
+	boolean validateSonarToken(Config config, HttpHeaders headers, RestClient restClient) {
 		try {
 			final String uri = config.getUrl() + "/api/authentication/validate";
-			final ResponseEntity<ValidationResult> response = restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<String>(headers), ValidationResult.class);
+			final ResponseEntity<ValidationResult> response = restClient.get().uri(uri).headers(h -> h.addAll(headers)).retrieve().toEntity(ValidationResult.class);
 			final ValidationResult result = response.getBody();
 			if (result != null) {
 				return result.isValid();
@@ -336,14 +334,14 @@ public class SqgraphApplication {
 	}
 
 	@VisibleForTesting
-	void expandApplications(Config config, HttpHeaders headers, RestTemplate restTemplate) {
+	void expandApplications(Config config, HttpHeaders headers, RestClient restClient) {
 		config.setExpandedApplications(new ArrayList<>());
 		for (Application app : config.getApplications()) {
 			if (app.getKey() != null) {
 				config.getExpandedApplications().add(app);
 			} else if (app.getQuery() != null) {
 				final String uri = config.getUrl() + "/api/projects/search?qualifiers=TRK&q=" + app.getQuery();
-				final ResponseEntity<ApiProjectsSearchResults> response = restTemplate.exchange(uri, HttpMethod.GET, new HttpEntity<String>(headers), ApiProjectsSearchResults.class);
+				final ResponseEntity<ApiProjectsSearchResults> response = restClient.get().uri(uri).headers(h -> h.addAll(headers)).retrieve().toEntity(ApiProjectsSearchResults.class);
 				final ApiProjectsSearchResults result = response.getBody();
 				if ((result != null) && (result.getComponents() != null)) {
 					for (ApiProjectsSearchResultsComponents c : result.getComponents()) {
@@ -362,7 +360,7 @@ public class SqgraphApplication {
 	}
 
 	@VisibleForTesting
-	Map<String, AssembledSearchHistory> fetchRawMetricsForApps(Config config, Map<String,SyntheticMetric> syntheticMetrics, HttpHeaders headers, RestTemplate restTemplate) {
+	Map<String, AssembledSearchHistory> fetchRawMetricsForApps(Config config, Map<String,SyntheticMetric> syntheticMetrics, HttpHeaders headers, RestClient restClient) {
 		final Map<String, AssembledSearchHistory> rawMetrics = new HashMap<>();
 		final DateTimeFormatter sdfsq = DateTimeFormatter.ofPattern("yyyy-MM-dd");
 
@@ -375,7 +373,7 @@ public class SqgraphApplication {
 				final LocalDate localDate = LocalDate.now(ZoneOffset.UTC).minusDays(config.getMaxReportHistory());
 				final String sdfsqString = sdfsq.format(localDate);
 
-				final AssembledSearchHistory history = getHistory(config, sdfsqString, key, metrics, headers, restTemplate);
+				final AssembledSearchHistory history = getHistory(config, sdfsqString, key, metrics, headers, restClient);
 				rawMetrics.put(key, history);
 
 				Thread.sleep(1);

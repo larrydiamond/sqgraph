@@ -10,18 +10,30 @@
  **/
 package com.ldiamond.sqgraph;
 
+import static org.hamcrest.Matchers.allOf;
+import static org.hamcrest.Matchers.endsWith;
+import static org.hamcrest.Matchers.startsWith;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.client.ExpectedCount.manyTimes;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withResourceNotFound;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.text.ParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -30,18 +42,21 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
-import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.RestClient;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.sun.net.httpserver.HttpServer;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import com.google.common.collect.HashBasedTable;
 
@@ -51,8 +66,24 @@ class SqgraphApplicationTests {
 	@TempDir
 	File tempDir;
 
-	@Mock
-	RestTemplate restTemplate;
+	private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
+
+	/** RestClient whose HTTP calls are answered by the paired MockRestServiceServer */
+	private record MockSonar(RestClient restClient, MockRestServiceServer server) {}
+
+	private static MockSonar mockSonar() {
+		final RestClient.Builder builder = RestClient.builder();
+		final MockRestServiceServer server = MockRestServiceServer.bindTo(builder).ignoreExpectOrder(true).build();
+		return new MockSonar(builder.build(), server);
+	}
+
+	private static String toJson(Object value) {
+		try {
+			return JSON_MAPPER.writeValueAsString(value);
+		} catch (JsonProcessingException e) {
+			throw new IllegalStateException(e);
+		}
+	}
 
 	@Test
 	void testAddMeasuresToHistory_nullMeasuresOnResult() {
@@ -85,12 +116,13 @@ class SqgraphApplicationTests {
 	void testGetHistory_nullBody() {
 		final Config config = new Config();
 		config.setUrl("prefix");
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(anyString(), eq(HttpMethod.GET), any(HttpEntity.class), eq(SearchHistory.class)))
-				.thenReturn(new ResponseEntity<>((SearchHistory) null, HttpStatus.OK));
-		final AssembledSearchHistory ash = SqgraphApplication.getHistory(config, "from", "key", "metrics", new HttpHeaders(), localRestTemplate);
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("prefix/api/measures/search_history?from=from&p=1&ps=999&component=key&metrics=metrics"))
+				.andRespond(withSuccess());
+		final AssembledSearchHistory ash = SqgraphApplication.getHistory(config, "from", "key", "metrics", new HttpHeaders(), sonar.restClient());
 		assertNotNull(ash);
 		assertNull(ash.getMeasures());
+		sonar.server().verify();
 	}
 
 	@Test
@@ -101,12 +133,13 @@ class SqgraphApplicationTests {
 		measures.setMetric("bugs");
 		final SearchHistory sh = new SearchHistory();
 		sh.setMeasures(new Measures[] {measures});
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(anyString(), eq(HttpMethod.GET), any(HttpEntity.class), eq(SearchHistory.class)))
-				.thenReturn(new ResponseEntity<>(sh, HttpStatus.OK))
-				.thenThrow(new AssertionError("requested a page after a response with no paging"));
-		final AssembledSearchHistory ash = SqgraphApplication.getHistory(config, "from", "key", "metrics", new HttpHeaders(), localRestTemplate);
+		final MockSonar sonar = mockSonar();
+		// expected once only, a request for a second page fails the test
+		sonar.server().expect(requestTo("prefix/api/measures/search_history?from=from&p=1&ps=999&component=key&metrics=metrics"))
+				.andRespond(withSuccess(toJson(sh), MediaType.APPLICATION_JSON));
+		final AssembledSearchHistory ash = SqgraphApplication.getHistory(config, "from", "key", "metrics", new HttpHeaders(), sonar.restClient());
 		assertEquals(1, ash.getMeasures().size());
+		sonar.server().verify();
 	}
 
 	@Test
@@ -118,12 +151,12 @@ class SqgraphApplicationTests {
 		config.setApplications(new Application[] {app});
 		final ApiProjectsSearchResults results = new ApiProjectsSearchResults();
 		results.setComponents(null);
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(
-				anyString(), eq(HttpMethod.GET), any(HttpEntity.class), eq(ApiProjectsSearchResults.class)))
-				.thenReturn(new ResponseEntity<>(results, HttpStatus.OK));
-		new SqgraphApplication().expandApplications(config, new HttpHeaders(), localRestTemplate);
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("http://sonar.example/api/projects/search?qualifiers=TRK&q=myQuery"))
+				.andRespond(withSuccess(toJson(results), MediaType.APPLICATION_JSON));
+		new SqgraphApplication().expandApplications(config, new HttpHeaders(), sonar.restClient());
 		assertEquals(0, config.getExpandedApplications().size());
+		sonar.server().verify();
 	}
 
 	@Test
@@ -143,13 +176,16 @@ class SqgraphApplicationTests {
 		paging.setTotal(0);
 		sh.setPaging(paging);
 		sh.setMeasures(new Measures[0]);
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(anyString(), eq(HttpMethod.GET), any(HttpEntity.class), eq(SearchHistory.class)))
-				.thenReturn(new ResponseEntity<>(sh, HttpStatus.OK));
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo(allOf(
+				startsWith("http://sonar.example/api/measures/search_history?from="),
+				endsWith("&p=1&ps=999&component=myApp&metrics=violations"))))
+				.andRespond(withSuccess(toJson(sh), MediaType.APPLICATION_JSON));
 		final Map<String, AssembledSearchHistory> result = new SqgraphApplication()
-				.fetchRawMetricsForApps(config, SqgraphApplication.populateSynthetics(config), new HttpHeaders(), localRestTemplate);
+				.fetchRawMetricsForApps(config, SqgraphApplication.populateSynthetics(config), new HttpHeaders(), sonar.restClient());
 		assertEquals(1, result.size());
 		assertTrue(result.containsKey("myApp"));
+		sonar.server().verify();
 	}
 
 	@Test
@@ -172,13 +208,14 @@ class SqgraphApplicationTests {
 		paging.setTotal(0);
 		sh.setPaging(paging);
 		sh.setMeasures(new Measures[0]);
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(org.mockito.ArgumentMatchers.contains("missingApp"), eq(HttpMethod.GET), any(HttpEntity.class), eq(SearchHistory.class)))
-				.thenThrow(org.springframework.web.client.HttpClientErrorException.NotFound.class);
-		when(localRestTemplate.exchange(org.mockito.ArgumentMatchers.contains("okApp"), eq(HttpMethod.GET), any(HttpEntity.class), eq(SearchHistory.class)))
-				.thenReturn(new ResponseEntity<>(sh, HttpStatus.OK));
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(request -> assertTrue(request.getURI().toString().contains("component=missingApp")))
+				.andRespond(withResourceNotFound());
+		sonar.server().expect(request -> assertTrue(request.getURI().toString().contains("component=okApp")))
+				.andRespond(withSuccess(toJson(sh), MediaType.APPLICATION_JSON));
 		final Map<String, AssembledSearchHistory> result = new SqgraphApplication()
-				.fetchRawMetricsForApps(config, SqgraphApplication.populateSynthetics(config), new HttpHeaders(), localRestTemplate);
+				.fetchRawMetricsForApps(config, SqgraphApplication.populateSynthetics(config), new HttpHeaders(), sonar.restClient());
+		sonar.server().verify();
 		assertEquals(1, result.size());
 		assertTrue(result.containsKey("okApp"));
 		assertFalse(result.containsKey("missingApp"));
@@ -503,12 +540,18 @@ class SqgraphApplicationTests {
 		
 		sh.setPaging(paging);
 
-		final ResponseEntity<SearchHistory> rsh = new ResponseEntity<>(sh, (HttpHeaders) null, HttpStatus.OK);
-		final HttpHeaders httpHeaders = new HttpHeaders();
-		final HttpEntity<String> hes = new HttpEntity<>(httpHeaders);
-		when (restTemplate.exchange("prefix/api/measures/search_history?from=blah&p=1&ps=999&component=blah&metrics=blah",HttpMethod.GET,hes,SearchHistory.class)).thenReturn(rsh);
-		when (restTemplate.exchange("prefix/api/measures/search_history?from=blah&p=2&ps=999&component=blah&metrics=blah",HttpMethod.GET,hes,SearchHistory.class)).thenReturn(rsh);
-		final AssembledSearchHistory ash = SqgraphApplication.getHistory(config, "blah", "blah", "blah", httpHeaders, restTemplate);
+		final HttpHeaders httpHeaders = SqgraphApplication.buildAuthHeaders("myToken");
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("prefix/api/measures/search_history?from=blah&p=1&ps=999&component=blah&metrics=blah"))
+				.andExpect(method(HttpMethod.GET))
+				.andExpect(header(HttpHeaders.AUTHORIZATION, "Basic bXlUb2tlbjo="))
+				.andRespond(withSuccess(toJson(sh), MediaType.APPLICATION_JSON));
+		sonar.server().expect(requestTo("prefix/api/measures/search_history?from=blah&p=2&ps=999&component=blah&metrics=blah"))
+				.andExpect(method(HttpMethod.GET))
+				.andExpect(header(HttpHeaders.AUTHORIZATION, "Basic bXlUb2tlbjo="))
+				.andRespond(withSuccess(toJson(sh), MediaType.APPLICATION_JSON));
+		final AssembledSearchHistory ash = SqgraphApplication.getHistory(config, "blah", "blah", "blah", httpHeaders, sonar.restClient());
+		sonar.server().verify();
 
 		assertEquals(4, ash.getMeasures().size());
 		assertEquals("first", ash.getMeasures().getFirst().getMetric());
@@ -534,11 +577,11 @@ class SqgraphApplicationTests {
 		final Measures[] measuresArray = new Measures[0];
 		sh.setMeasures(measuresArray);
 
-		final ResponseEntity<SearchHistory> rsh = new ResponseEntity<>(sh, (HttpHeaders) null, HttpStatus.OK);
-		final HttpHeaders httpHeaders = new HttpHeaders();
-		final HttpEntity<String> hes = new HttpEntity<>(httpHeaders);
-		when (restTemplate.exchange("prefix/api/measures/search_history?from=blah&p=1&ps=999&component=blah&metrics=blah",HttpMethod.GET,hes,SearchHistory.class)).thenReturn(rsh);
-		final AssembledSearchHistory ash = SqgraphApplication.getHistory(config, "blah", "blah", "blah", httpHeaders, restTemplate);
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("prefix/api/measures/search_history?from=blah&p=1&ps=999&component=blah&metrics=blah"))
+				.andRespond(withSuccess(toJson(sh), MediaType.APPLICATION_JSON));
+		final AssembledSearchHistory ash = SqgraphApplication.getHistory(config, "blah", "blah", "blah", new HttpHeaders(), sonar.restClient());
+		sonar.server().verify();
 
 		assertEquals(0, ash.getMeasures().size());
 	}
@@ -597,10 +640,11 @@ class SqgraphApplicationTests {
 		config.setUrl("someurl");
 		final ValidationResult validationResult = new ValidationResult();
 		validationResult.setValid(true);
-		final ResponseEntity<ValidationResult> response = new ResponseEntity<>(validationResult, HttpStatus.OK);
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(anyString(), eq(HttpMethod.GET), any(), eq(ValidationResult.class))).thenReturn(response);
-		final boolean b = new SqgraphApplication().validateSonarToken(config, new HttpHeaders(), localRestTemplate);
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("someurl/api/authentication/validate"))
+				.andRespond(withSuccess(toJson(validationResult), MediaType.APPLICATION_JSON));
+		final boolean b = new SqgraphApplication().validateSonarToken(config, new HttpHeaders(), sonar.restClient());
+		sonar.server().verify();
 		assertTrue(b);
 	}
 
@@ -610,10 +654,11 @@ class SqgraphApplicationTests {
 		config.setUrl("someurl");
 		final ValidationResult validationResult = new ValidationResult();
 		validationResult.setValid(false);
-		final ResponseEntity<ValidationResult> response = new ResponseEntity<>(validationResult, HttpStatus.OK);
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(anyString(), eq(HttpMethod.GET), any(), eq(ValidationResult.class))).thenReturn(response);
-		final boolean b = new SqgraphApplication().validateSonarToken(config, new HttpHeaders(), localRestTemplate);
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("someurl/api/authentication/validate"))
+				.andRespond(withSuccess(toJson(validationResult), MediaType.APPLICATION_JSON));
+		final boolean b = new SqgraphApplication().validateSonarToken(config, new HttpHeaders(), sonar.restClient());
+		sonar.server().verify();
 		assertFalse(b);
 	}
 
@@ -621,10 +666,11 @@ class SqgraphApplicationTests {
 	void testValidateSonarTokenNull() {
 		final Config config = new Config();
 		config.setUrl("someurl");
-		final ResponseEntity<ValidationResult> response = new ResponseEntity<>((ValidationResult) null, HttpStatus.OK);
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(anyString(), eq(HttpMethod.GET), any(), eq(ValidationResult.class))).thenReturn(response);
-		final boolean b = new SqgraphApplication().validateSonarToken(config, new HttpHeaders(), localRestTemplate);
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("someurl/api/authentication/validate"))
+				.andRespond(withSuccess());
+		final boolean b = new SqgraphApplication().validateSonarToken(config, new HttpHeaders(), sonar.restClient());
+		sonar.server().verify();
 		assertFalse(b);
 	}
 
@@ -713,22 +759,19 @@ class SqgraphApplicationTests {
 		// mocks
 		final Config cfg = mock(Config.class);
         when(cfg.getUrl()).thenReturn("http://sonar.example");
-		final RestTemplate rest = mock(RestTemplate.class);
+		final MockSonar sonar = mockSonar();
 
-		final ValidationResult vr = mock(ValidationResult.class);
-        when(vr.isValid()).thenReturn(true);
+		final ValidationResult vr = new ValidationResult();
+        vr.setValid(true);
 
-		final ResponseEntity<ValidationResult> resp = new ResponseEntity<>(vr, HttpStatus.OK);
-        when(rest.exchange(
-                anyString(),
-                eq(HttpMethod.GET),
-                any(HttpEntity.class),
-                eq(ValidationResult.class)))
-            .thenReturn(resp);
+        sonar.server().expect(requestTo("http://sonar.example/api/authentication/validate"))
+            .andExpect(method(HttpMethod.GET))
+            .andRespond(withSuccess(toJson(vr), MediaType.APPLICATION_JSON));
 
 		final SqgraphApplication app = new SqgraphApplication();
-		final boolean ok = app.validateSonarToken(cfg, new HttpHeaders(), rest);
+		final boolean ok = app.validateSonarToken(cfg, new HttpHeaders(), sonar.restClient());
         assertTrue(ok);
+        sonar.server().verify();
     }
 
 	@Test
@@ -771,8 +814,8 @@ class SqgraphApplicationTests {
 		app.setKey("myKey");
 		app.setTitle("My App");
 		config.setApplications(new Application[] {app});
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		new SqgraphApplication().expandApplications(config, new HttpHeaders(), localRestTemplate);
+		final RestClient localRestClient = mock(RestClient.class);
+		new SqgraphApplication().expandApplications(config, new HttpHeaders(), localRestClient);
 		assertEquals(1, config.getExpandedApplications().size());
 		assertEquals("myKey", config.getExpandedApplications().getFirst().getKey());
 		assertEquals("My App", config.getExpandedApplications().getFirst().getTitle());
@@ -795,13 +838,13 @@ class SqgraphApplicationTests {
 		final ApiProjectsSearchResults results = new ApiProjectsSearchResults();
 		results.setComponents(new ApiProjectsSearchResultsComponents[] {c1, c2});
 
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(
-				eq("http://sonar.example/api/projects/search?qualifiers=TRK&q=myQuery"),
-				eq(HttpMethod.GET), any(HttpEntity.class), eq(ApiProjectsSearchResults.class)))
-				.thenReturn(new ResponseEntity<>(results, HttpStatus.OK));
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("http://sonar.example/api/projects/search?qualifiers=TRK&q=myQuery"))
+				.andExpect(method(HttpMethod.GET))
+				.andRespond(withSuccess(toJson(results), MediaType.APPLICATION_JSON));
 
-		new SqgraphApplication().expandApplications(config, new HttpHeaders(), localRestTemplate);
+		new SqgraphApplication().expandApplications(config, new HttpHeaders(), sonar.restClient());
+		sonar.server().verify();
 		assertEquals(2, config.getExpandedApplications().size());
 		assertEquals("proj1", config.getExpandedApplications().getFirst().getKey());
 		assertEquals("Project One", config.getExpandedApplications().getFirst().getTitle());
@@ -817,13 +860,12 @@ class SqgraphApplicationTests {
 		app.setQuery("myQuery");
 		config.setApplications(new Application[] {app});
 
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		when(localRestTemplate.exchange(
-				eq("http://sonar.example/api/projects/search?qualifiers=TRK&q=myQuery"),
-				eq(HttpMethod.GET), any(HttpEntity.class), eq(ApiProjectsSearchResults.class)))
-				.thenReturn(new ResponseEntity<>((ApiProjectsSearchResults) null, HttpStatus.OK));
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(requestTo("http://sonar.example/api/projects/search?qualifiers=TRK&q=myQuery"))
+				.andRespond(withSuccess());
 
-		new SqgraphApplication().expandApplications(config, new HttpHeaders(), localRestTemplate);
+		new SqgraphApplication().expandApplications(config, new HttpHeaders(), sonar.restClient());
+		sonar.server().verify();
 		assertEquals(0, config.getExpandedApplications().size());
 	}
 
@@ -832,8 +874,8 @@ class SqgraphApplicationTests {
 		final Config config = new Config();
 		final Application app = new Application();
 		config.setApplications(new Application[] {app});
-		final RestTemplate localRestTemplate = mock(RestTemplate.class);
-		new SqgraphApplication().expandApplications(config, new HttpHeaders(), localRestTemplate);
+		final RestClient localRestClient = mock(RestClient.class);
+		new SqgraphApplication().expandApplications(config, new HttpHeaders(), localRestClient);
 		assertEquals(0, config.getExpandedApplications().size());
 	}
 
@@ -903,7 +945,7 @@ class SqgraphApplicationTests {
 		config.getApplications()[0].setTitle(null);
 		final String key = config.getApplications()[0].getKey();
 		final Map<String, SyntheticMetric> synthetics = SqgraphApplication.populateSynthetics(config);
-		final RestTemplate rt = mockRestTemplateForHistory(emptySearchHistory());
+		final RestClient rt = mockRestClientForHistory(emptySearchHistory());
 
 		new SqgraphApplication().loadDataAndGenerateReport(config, synthetics, new HttpHeaders(), rt);
 
@@ -933,11 +975,11 @@ class SqgraphApplicationTests {
 		return config;
 	}
 
-	private RestTemplate mockRestTemplateForHistory(SearchHistory sh) {
-		final RestTemplate rt = mock(RestTemplate.class);
-		when(rt.exchange(anyString(), eq(HttpMethod.GET), any(HttpEntity.class), eq(SearchHistory.class)))
-				.thenReturn(new ResponseEntity<>(sh, HttpStatus.OK));
-		return rt;
+	private RestClient mockRestClientForHistory(SearchHistory sh) {
+		final MockSonar sonar = mockSonar();
+		sonar.server().expect(manyTimes(), request -> assertTrue(request.getURI().getPath().endsWith("/api/measures/search_history")))
+				.andRespond(withSuccess(toJson(sh), MediaType.APPLICATION_JSON));
+		return sonar.restClient();
 	}
 
 	private SearchHistory emptySearchHistory() {
@@ -953,7 +995,7 @@ class SqgraphApplicationTests {
 	void testLoadDataAndGenerateReport_noPdf() {
 		final Config config = buildMinimalConfig("http://sonar.example");
 		final Map<String, SyntheticMetric> synthetics = SqgraphApplication.populateSynthetics(config);
-		final RestTemplate rt = mockRestTemplateForHistory(emptySearchHistory());
+		final RestClient rt = mockRestClientForHistory(emptySearchHistory());
 		new SqgraphApplication().loadDataAndGenerateReport(config, synthetics, new HttpHeaders(), rt);
 		// expanded applications should contain the single app with key
 		assertEquals(1, config.getExpandedApplications().size());
@@ -966,7 +1008,7 @@ class SqgraphApplicationTests {
 		final Config config = buildMinimalConfig("http://sonar.example");
 		config.setPdf(pdfFile.getAbsolutePath());
 		final Map<String, SyntheticMetric> synthetics = SqgraphApplication.populateSynthetics(config);
-		final RestTemplate rt = mockRestTemplateForHistory(emptySearchHistory());
+		final RestClient rt = mockRestClientForHistory(emptySearchHistory());
 		new SqgraphApplication().loadDataAndGenerateReport(config, synthetics, new HttpHeaders(), rt);
 		assertTrue(pdfFile.exists());
 		assertTrue(pdfFile.length() > 0);
@@ -980,8 +1022,71 @@ class SqgraphApplicationTests {
 		app2.setTitle("App Two");
 		config.setApplications(new Application[] {config.getApplications()[0], app2});
 		final Map<String, SyntheticMetric> synthetics = SqgraphApplication.populateSynthetics(config);
-		final RestTemplate rt = mockRestTemplateForHistory(emptySearchHistory());
+		final RestClient rt = mockRestClientForHistory(emptySearchHistory());
 		new SqgraphApplication().loadDataAndGenerateReport(config, synthetics, new HttpHeaders(), rt);
 		assertEquals(2, config.getExpandedApplications().size());
+	}
+
+	/** Local HTTP server standing in for SonarQube, records "path authorization" for every request */
+	private HttpServer startFakeSonar(boolean tokenValid, List<String> requests) throws IOException {
+		final String historyJson = toJson(emptySearchHistory());
+		final HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+		server.createContext("/", exchange -> {
+			final String path = exchange.getRequestURI().getPath();
+			requests.add(path + " " + exchange.getRequestHeaders().getFirst(HttpHeaders.AUTHORIZATION));
+			final String body = path.endsWith("/api/authentication/validate") ? "{\"valid\":" + tokenValid + "}" : historyJson;
+			final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+			exchange.getResponseHeaders().set(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE);
+			exchange.sendResponseHeaders(200, bytes.length);
+			try (OutputStream responseBody = exchange.getResponseBody()) {
+				responseBody.write(bytes);
+			}
+		});
+		server.start();
+		return server;
+	}
+
+	private void runCommandLineRunner(HttpServer server, String token) throws Exception {
+		final File configFile = new File(tempDir, "config.json");
+		Files.writeString(configFile.toPath(), "{\"url\":\"http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort()
+				+ "\",\"maxReportHistory\":30,\"applications\":[{\"key\":\"appKey\",\"title\":\"App Title\"}],\"metrics\":[]}");
+		final String previousLogin = SqgraphApplication.login;
+		final String previousFilename = SqgraphApplication.filename;
+		SqgraphApplication.login = token;
+		SqgraphApplication.filename = configFile.getAbsolutePath();
+		try {
+			new SqgraphApplication().commandLineRunner(null).run();
+		} finally {
+			SqgraphApplication.login = previousLogin;
+			SqgraphApplication.filename = previousFilename;
+		}
+	}
+
+	@Test
+	void testCommandLineRunner_validTokenLoadsHistory() throws Exception {
+		final List<String> requests = new CopyOnWriteArrayList<>();
+		final HttpServer server = startFakeSonar(true, requests);
+		try {
+			runCommandLineRunner(server, "goodToken");
+		} finally {
+			server.stop(0);
+		}
+		final String authorization = SqgraphApplication.buildAuthHeaders("goodToken").getFirst(HttpHeaders.AUTHORIZATION);
+		assertEquals(List.of(
+				"/api/authentication/validate " + authorization,
+				"/api/measures/search_history " + authorization), requests);
+	}
+
+	@Test
+	void testCommandLineRunner_invalidTokenStopsBeforeLoadingData() throws Exception {
+		final List<String> requests = new CopyOnWriteArrayList<>();
+		final HttpServer server = startFakeSonar(false, requests);
+		try {
+			runCommandLineRunner(server, "badToken");
+		} finally {
+			server.stop(0);
+		}
+		final String authorization = SqgraphApplication.buildAuthHeaders("badToken").getFirst(HttpHeaders.AUTHORIZATION);
+		assertEquals(List.of("/api/authentication/validate " + authorization), requests);
 	}
 }

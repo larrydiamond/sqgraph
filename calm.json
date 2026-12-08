@@ -23,7 +23,26 @@
           "unique-id": "sqgraph-cli-command",
           "description": "Command line: java -jar sqgraph.jar <config.json>, with the token in SONAR_TOKEN, SONARLOGIN, SONAR_LOGIN or SONARTOKEN."
         }
-      ]
+      ],
+      "controls": {
+        "architecture-conformance": {
+          "description": "Compiled main and test classes are checked at build time against Netflix Nebula ArchRules (runner plugin com.netflix.nebula.archrules.runner) for deprecated APIs, Guava, javax, Joda, nullability, known insecure (CVE) APIs, Spring and testing framework rules. The build fails on HIGH priority violations.",
+          "requirements": [
+            {
+              "requirement-url": "https://github.com/nebula-plugins/nebula-archrules-plugin",
+              "config": {
+                "gradle-plugin": "com.netflix.nebula.archrules.runner:1.5.2",
+                "rule-libraries-version": "2.1.0",
+                "failure-threshold": "HIGH",
+                "tasks": [
+                  "checkArchRulesMain",
+                  "checkArchRulesTest"
+                ]
+              }
+            }
+          ]
+        }
+      }
     },
     {
       "unique-id": "sonarqube-server",
@@ -101,7 +120,7 @@
     },
     {
       "unique-id": "sqgraph-calls-sonarqube",
-      "description": "The application validates the token, expands project searches, and pages through measures history for each project.",
+      "description": "The application validates the token, expands project searches, and pages through measures history for each project, using Spring's synchronous RestClient.",
       "relationship-type": {
         "connects": {
           "source": {
