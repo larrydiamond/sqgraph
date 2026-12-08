@@ -28,6 +28,12 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.text.ParseException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -36,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -48,6 +55,7 @@ import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.sun.net.httpserver.HttpServer;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import com.google.common.collect.HashBasedTable;
@@ -1017,5 +1025,68 @@ class SqgraphApplicationTests {
 		final RestClient rt = mockRestClientForHistory(emptySearchHistory());
 		new SqgraphApplication().loadDataAndGenerateReport(config, synthetics, new HttpHeaders(), rt);
 		assertEquals(2, config.getExpandedApplications().size());
+	}
+
+	/** Local HTTP server standing in for SonarQube, records "path authorization" for every request */
+	private HttpServer startFakeSonar(boolean tokenValid, List<String> requests) throws IOException {
+		final String historyJson = toJson(emptySearchHistory());
+		final HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+		server.createContext("/", exchange -> {
+			final String path = exchange.getRequestURI().getPath();
+			requests.add(path + " " + exchange.getRequestHeaders().getFirst(HttpHeaders.AUTHORIZATION));
+			final String body = path.endsWith("/api/authentication/validate") ? "{\"valid\":" + tokenValid + "}" : historyJson;
+			final byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+			exchange.getResponseHeaders().set(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE);
+			exchange.sendResponseHeaders(200, bytes.length);
+			try (OutputStream responseBody = exchange.getResponseBody()) {
+				responseBody.write(bytes);
+			}
+		});
+		server.start();
+		return server;
+	}
+
+	private void runCommandLineRunner(HttpServer server, String token) throws Exception {
+		final File configFile = new File(tempDir, "config.json");
+		Files.writeString(configFile.toPath(), "{\"url\":\"http://" + server.getAddress().getHostString() + ":" + server.getAddress().getPort()
+				+ "\",\"maxReportHistory\":30,\"applications\":[{\"key\":\"appKey\",\"title\":\"App Title\"}],\"metrics\":[]}");
+		final String previousLogin = SqgraphApplication.login;
+		final String previousFilename = SqgraphApplication.filename;
+		SqgraphApplication.login = token;
+		SqgraphApplication.filename = configFile.getAbsolutePath();
+		try {
+			new SqgraphApplication().commandLineRunner(null).run();
+		} finally {
+			SqgraphApplication.login = previousLogin;
+			SqgraphApplication.filename = previousFilename;
+		}
+	}
+
+	@Test
+	void testCommandLineRunner_validTokenLoadsHistory() throws Exception {
+		final List<String> requests = new CopyOnWriteArrayList<>();
+		final HttpServer server = startFakeSonar(true, requests);
+		try {
+			runCommandLineRunner(server, "goodToken");
+		} finally {
+			server.stop(0);
+		}
+		final String authorization = SqgraphApplication.buildAuthHeaders("goodToken").getFirst(HttpHeaders.AUTHORIZATION);
+		assertEquals(List.of(
+				"/api/authentication/validate " + authorization,
+				"/api/measures/search_history " + authorization), requests);
+	}
+
+	@Test
+	void testCommandLineRunner_invalidTokenStopsBeforeLoadingData() throws Exception {
+		final List<String> requests = new CopyOnWriteArrayList<>();
+		final HttpServer server = startFakeSonar(false, requests);
+		try {
+			runCommandLineRunner(server, "badToken");
+		} finally {
+			server.stop(0);
+		}
+		final String authorization = SqgraphApplication.buildAuthHeaders("badToken").getFirst(HttpHeaders.AUTHORIZATION);
+		assertEquals(List.of("/api/authentication/validate " + authorization), requests);
 	}
 }
